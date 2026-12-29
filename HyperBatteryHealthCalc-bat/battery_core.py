@@ -1540,13 +1540,16 @@ class BatteryExtractor:
                         seen[name].append(int(m.group(1)))
 
         designs = [value for value in seen['design'] if value > 0]
-        if designs and (not info.has_design_capacity or info.design_capacity_source != DESIGN_SOURCE_HEALTH):
+        # Health nodes are the highest-confidence source. Each later health
+        # snapshot in the ordered archive replaces the previous one; otherwise
+        # the first health file would mask fresher values in a later bugreport.
+        if designs:
             info.design_capacity = designs[-1] / 1000
             info.design_capacity_source = DESIGN_SOURCE_HEALTH
-        if seen['cycle'] and info.cycle_count is None:
+        if seen['cycle']:
             info.cycle_count = seen['cycle'][-1]
             info.cycle_count_source = CYCLE_SOURCE_HEALTH
-        if seen['full'] and info.full_capacity is None:
+        if seen['full']:
             info.full_capacity = seen['full'][-1] / 1000
 
         labels = {'design': 'batteryFullChargeDesignCapacityUah', 'cycle': 'batteryCycleCount', 'full': 'batteryFullCharge'}

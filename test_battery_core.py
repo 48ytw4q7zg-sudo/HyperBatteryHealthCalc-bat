@@ -1016,6 +1016,80 @@ class EvidenceAndChargeLoggerTests(unittest.TestCase):
                          (5000, "手动输入", False))
         self.assertFalse(any("已降级使用" in item for item in info.parse_warnings))
 
+    def test_latest_health_snapshot_wins_across_inner_bugreport_archives(self):
+        def inner_archive(design_uah: int, cycles: int, full_uah: int, day: str) -> bytes:
+            buffer = io.BytesIO()
+            health = "\\n".join([
+                f"batteryFullChargeDesignCapacityUah: {design_uah}",
+                f"batteryCycleCount: {cycles}",
+                f"batteryFullChargeUah: {full_uah}",
+            ])
+            bugreport = "\\n".join([
+                "[ro.product.marketname]: [Synthetic Multi-Snapshot Device]",
+                f"== dumpstate: {day} 10:00:00",
+                "Statistics since last charge:",
+                "  Min learned battery capacity: 4500 mAh",
+                "",
+            ])
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as inner:
+                inner.writestr("dump/android.hardware.health-service.txt", health)
+                inner.writestr("dump/bugreport.txt", bugreport)
+            return buffer.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "multi-health.zip"
+            with zipfile.ZipFile(path, "w") as outer:
+                outer.writestr("bugreport-2026-01-01.zip", inner_archive(5_000_000, 120, 4_600_000, "2026-01-01"))
+                outer.writestr("bugreport-2026-09-01.zip", inner_archive(6_000_000, 250, 5_100_000, "2026-09-01"))
+            info = BatteryExtractor().extract(path)
+
+        self.assertEqual(info.device_name, "Synthetic Multi-Snapshot Device")
+        self.assertEqual(info.design_capacity, 6000)
+        self.assertEqual(info.design_capacity_source, DESIGN_SOURCE_HEALTH)
+        self.assertEqual(info.cycle_count, 250)
+        self.assertEqual(info.full_capacity, 5100)
+
+    def test_synthetic_model_matrix_for_capacity_source_priority(self):
+        def run_profile(model: str, estimate: int | None, health_design: int | None,
+                        bms_design: int | None) -> BatteryInfo:
+            bugreport_lines = [
+                f"[ro.product.marketname]: [{model}]",
+                "== dumpstate: 2026-10-02 10:00:00",
+                "Statistics since last charge:",
+            ]
+            if estimate is not None:
+                bugreport_lines.append(f"  Estimated battery capacity: {estimate} mAh")
+            bugreport_lines.extend(["  Min learned battery capacity: 4200 mAh", ""])
+            inner_files = {"bugreport-synthetic.txt": "\\n".join(bugreport_lines)}
+            if health_design is not None:
+                inner_files["dump/android.hardware.health-service.txt"] = (
+                    f"batteryFullChargeDesignCapacityUah: {health_design * 1000}\\n"
+                    "batteryCycleCount: 300\\n"
+                )
+            outer_files = {}
+            if bms_design is not None:
+                outer_files["charge_logger.csv"] = (
+                    "time,bms_chg_full_design,bms_chg_full,bms_cycle_count,battery_soh\\n"
+                    f"2026-10-02 10:00:00,{bms_design},{int(bms_design * 0.82)},300,90\\n"
+                )
+            with tempfile.TemporaryDirectory() as tmp:
+                path = _nested_zip(Path(tmp) / "profile.zip", inner_files, outer_files)
+                return BatteryExtractor().extract(path)
+
+        # Synthetic profiles represent source-availability patterns only; they
+        # are not real-device measurements and must not be reported as such.
+        health_profile = run_profile("Synthetic Health-Node Profile", 5000, 5000, 5200)
+        self.assertEqual((health_profile.design_capacity, health_profile.design_capacity_source),
+                         (5000, DESIGN_SOURCE_HEALTH))
+
+        bms_profile = run_profile("Synthetic BMS-Fallback Profile", 5000, None, 5100)
+        self.assertEqual((bms_profile.design_capacity, bms_profile.design_capacity_source),
+                         (5100, DESIGN_SOURCE_BMS))
+
+        estimate_profile = run_profile("Synthetic Estimate-Fallback Profile", 6100, None, 3000)
+        self.assertEqual((estimate_profile.design_capacity, estimate_profile.design_capacity_source),
+                         (6100, DESIGN_SOURCE_ESTIMATED))
+        self.assertTrue(any("相差超过 30%" in warning for warning in estimate_profile.parse_warnings))
     def test_health_node_uses_last_snapshot_and_reports_changes(self):
         health = "\n".join([
             "batteryFullChargeDesignCapacityUah: 0",
