@@ -1478,7 +1478,7 @@ class BatteryExtractor:
             run.begin(entry.filename)
             entry_collector = _BmsCollector()
             try:
-                self._parse_charge_logger_entry(zf, entry.filename, entry_collector, run)
+                self._parse_charge_logger_entry(zf, entry, entry_collector, run)
             except ExtractionCancelled:
                 raise
             except Exception as exc:
@@ -2075,9 +2075,17 @@ class BatteryExtractor:
         elif key == 'Capacity level' and int_value is not None:
             info.capacity_level = int_value
 
-    def _parse_charge_logger_entry(self, zf: zipfile.ZipFile, filename: str, collector: "_BmsCollector", run: _ExtractRun) -> None:
+    def _parse_charge_logger_entry(self, zf: zipfile.ZipFile, entry: zipfile.ZipInfo, collector: "_BmsCollector", run: _ExtractRun) -> None:
+        filename = entry.filename
         kind = _charge_logger_kind(filename)
-        with zf.open(filename) as raw:
+        declared = int(getattr(entry, "file_size", 0) or 0)
+        if declared > self._MAX_CHARGE_LOG_MEMBER_BYTES:
+            raise ValueError(
+                f"charge_logger 外层成员解压后过大: {declared} > {self._MAX_CHARGE_LOG_MEMBER_BYTES}"
+            )
+        # Use ZipInfo rather than the filename so duplicate names do not silently
+        # redirect this parse to another central-directory entry.
+        with zf.open(entry) as raw:
             if kind == 'tar':
                 # 流式读取：tar 可能有几十 MB，不整包载入内存。
                 with tarfile.open(fileobj=raw, mode='r|*') as archive:
