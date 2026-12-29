@@ -38,6 +38,10 @@ jobs:
       - name: Check merge-conflict markers
         shell: pwsh
         run: |
-          $matches = git grep -n -E '^(<<<<<<<|=======|>>>>>>>)' -- ':!*.md'
-          if ($LASTEXITCODE -eq 0) { $matches; throw "Merge-conflict markers found." }
-          if ($LASTEXITCODE -gt 1) { throw "git grep failed with exit code $LASTEXITCODE" }
+          $PSNativeCommandUseErrorActionPreference = $false
+          $found = @(git grep -n -E '^(<<<<<<< |=======$|>>>>>>> )' -- ':!*.md')
+          $result = $LASTEXITCODE
+          if ($result -eq 0) { $found; exit 1 }
+          if ($result -ne 1) { exit $result }
+          Write-Output "No merge-conflict markers found."
+          exit 0
