@@ -1127,5 +1127,27 @@ class CliExportTests(unittest.TestCase):
         self.assertEqual(result, 1)
 
 
+    def test_extractor_rejects_archives_with_excessive_central_directory_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "many-entries.zip"
+            with zipfile.ZipFile(report_path, "w") as outer:
+                for index in range(3):
+                    outer.writestr(f"misc/{index}.txt", "x")
+            with patch.object(BatteryExtractor, "_MAX_ARCHIVE_ENTRIES", 2):
+                with self.assertRaisesRegex(ValueError, "成员数量超过安全上限"):
+                    BatteryExtractor().extract(report_path)
+
+    def test_extractor_rejects_too_many_nested_archives_before_decompression(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "many-nested.zip"
+            with zipfile.ZipFile(report_path, "w") as outer:
+                outer.writestr("nested-one.zip", b"not-read-yet")
+                outer.writestr("nested-two.zip", b"not-read-yet")
+            with patch.object(BatteryExtractor, "_MAX_NESTED_ARCHIVES", 1):
+                with self.assertRaisesRegex(ValueError, "内嵌 ZIP 数量超过安全上限"):
+                    BatteryExtractor().extract(report_path)
+
+
+
 if __name__ == "__main__":
     unittest.main()

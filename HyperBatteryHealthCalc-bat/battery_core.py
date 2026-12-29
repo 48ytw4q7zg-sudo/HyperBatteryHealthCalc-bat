@@ -1321,6 +1321,9 @@ class BatteryExtractor:
     # Bound nested-archive disk use; real Xiaomi bugreports stay well below this.
     _MAX_INNER_ZIP_BYTES = 512 * 1024 * 1024
     _MAX_CHARGE_LOG_MEMBER_BYTES = 512 * 1024 * 1024
+    # Protect zipfile's central-directory allocation and repeated nested-archive work.
+    _MAX_ARCHIVE_ENTRIES = 50_000
+    _MAX_NESTED_ARCHIVES = 64
     _MAX_STATS_LINES = 5000
     _PROGRESS_LINE_INTERVAL = 4096
     # 已知与电池诊断无关的内层包（语音唤醒模型、应用日志），按文件名跳过，报告里只汇总提示一次。
@@ -1440,12 +1443,17 @@ class BatteryExtractor:
 
     def _parse_bundle_payload(self, zf: zipfile.ZipFile, info: BatteryInfo, run: Optional[_ExtractRun] = None) -> bool:
         run = run or _ExtractRun()
+        entries = zf.infolist()
+        if len(entries) > self._MAX_ARCHIVE_ENTRIES:
+            raise ValueError(
+                f'诊断归档成员数量超过安全上限: {len(entries)} > {self._MAX_ARCHIVE_ENTRIES}'
+            )
         parsed = False
         for keyword, parser in (
             ('android.hardware.health', self._parse_health_stream),
             ('bugreport', self._parse_bugreport_stream),
         ):
-            for entry in zf.infolist():
+            for entry in entries:
                 name = entry.filename.lower()
                 if entry.is_dir() or not name.endswith('.txt') or keyword not in name:
                     continue
@@ -1464,7 +1472,7 @@ class BatteryExtractor:
 
         collector = _BmsCollector()
         unrecognized: list[str] = []
-        for entry in zf.infolist():
+        for entry in entries:
             if entry.is_dir() or _charge_logger_kind(entry.filename) is None:
                 continue
             run.begin(entry.filename)
@@ -1495,9 +1503,15 @@ class BatteryExtractor:
         其它包先解析、bugreport 包最后解析，组内沿用旧版的完整路径字典序（两个网页的 orderZipEntries 同序），
         同一目录、同一前缀的带日期文件名即按日期先后，排在最后的一份生效；已知无关包直接跳过。
         """
+        entries = outer_zip.infolist()
+        if len(entries) > cls._MAX_ARCHIVE_ENTRIES:
+            raise ValueError(
+                f'诊断归档成员数量超过安全上限: {len(entries)} > {cls._MAX_ARCHIVE_ENTRIES}'
+            )
         candidates = []
         skipped = []
-        for name in outer_zip.namelist():
+        for entry in entries:
+            name = entry.filename
             if not name or name.endswith('/') or not name.lower().endswith('.zip'):
                 continue
             base = name.replace('\\', '/').rsplit('/', 1)[-1].lower()
@@ -1505,6 +1519,10 @@ class BatteryExtractor:
                 skipped.append(name)
                 continue
             candidates.append((1 if 'bugreport' in base else 0, name))
+            if len(candidates) > cls._MAX_NESTED_ARCHIVES:
+                raise ValueError(
+                    f'诊断归档内嵌 ZIP 数量超过安全上限: {len(candidates)} > {cls._MAX_NESTED_ARCHIVES}'
+                )
         return [name for _group, name in sorted(candidates)], skipped
 
     def _parse_health_stream(self, zf: zipfile.ZipFile, filename: str, info: BatteryInfo, run: Optional[_ExtractRun] = None) -> None:
