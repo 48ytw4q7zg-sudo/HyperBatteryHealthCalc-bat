@@ -5,6 +5,9 @@ All notable changes to HyperBatteryHealthCalc-bat are documented here.
 ## [Unreleased]
 
 ### Security
+- Enforce the charge_logger member-size cap on outer ZIP entries before parsing CSV/TXT/LOG/TAR payloads, not only on files nested inside TAR archives.
+
+### Security
 - Bound ZIP central-directory member counts and nested-diagnostic archive counts before parsing/decompression to limit memory and repeated-work abuse.
 
 ### Tests
