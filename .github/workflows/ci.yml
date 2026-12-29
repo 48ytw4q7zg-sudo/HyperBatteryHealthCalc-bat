@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-regression:
+    name: Windows Python and browser logic regression
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify governance files
+        shell: pwsh
+        run: |
+          foreach ($path in @("SECURITY.md", "CODEOWNERS", "CHANGELOG.md")) {
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing governance file: $path" }
+          }
+      - name: Run Python core regressions
+        run: python -m unittest test_battery_core test_functional_completion -v
+      - name: Run browser parser regressions
+        run: node test_web_logic.cjs
+      - name: Check merge-conflict markers
+        shell: pwsh
+        run: |
+          $matches = git grep -n -E '^(<<<<<<<|=======|>>>>>>>)' -- ':!*.md'
+          if ($LASTEXITCODE -eq 0) { $matches; throw "Merge-conflict markers found." }
+          if ($LASTEXITCODE -gt 1) { throw "git grep failed with exit code $LASTEXITCODE" }

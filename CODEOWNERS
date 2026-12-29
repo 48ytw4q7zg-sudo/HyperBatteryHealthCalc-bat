@@ -1,0 +1,10 @@
+# Default reviewer
+* @48ytw4q7zg-sudo
+
+# Diagnostic parsing, calculations and packaging
+/HyperBatteryHealthCalc-bat/ @48ytw4q7zg-sudo
+/packaging/ @48ytw4q7zg-sudo
+/build_windows.ps1 @48ytw4q7zg-sudo
+/test_battery_core.py @48ytw4q7zg-sudo
+/test_functional_completion.py @48ytw4q7zg-sudo
+/test_web_logic.cjs @48ytw4q7zg-sudo
