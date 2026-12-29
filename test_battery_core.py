@@ -1019,12 +1019,12 @@ class EvidenceAndChargeLoggerTests(unittest.TestCase):
     def test_latest_health_snapshot_wins_across_inner_bugreport_archives(self):
         def inner_archive(design_uah: int, cycles: int, full_uah: int, day: str) -> bytes:
             buffer = io.BytesIO()
-            health = "\\n".join([
+            health = "\n".join([
                 f"batteryFullChargeDesignCapacityUah: {design_uah}",
                 f"batteryCycleCount: {cycles}",
                 f"batteryFullChargeUah: {full_uah}",
             ])
-            bugreport = "\\n".join([
+            bugreport = "\n".join([
                 "[ro.product.marketname]: [Synthetic Multi-Snapshot Device]",
                 f"== dumpstate: {day} 10:00:00",
                 "Statistics since last charge:",
@@ -1060,17 +1060,17 @@ class EvidenceAndChargeLoggerTests(unittest.TestCase):
             if estimate is not None:
                 bugreport_lines.append(f"  Estimated battery capacity: {estimate} mAh")
             bugreport_lines.extend(["  Min learned battery capacity: 4200 mAh", ""])
-            inner_files = {"bugreport-synthetic.txt": "\\n".join(bugreport_lines)}
+            inner_files = {"bugreport-synthetic.txt": "\n".join(bugreport_lines)}
             if health_design is not None:
                 inner_files["dump/android.hardware.health-service.txt"] = (
-                    f"batteryFullChargeDesignCapacityUah: {health_design * 1000}\\n"
-                    "batteryCycleCount: 300\\n"
+                    f"batteryFullChargeDesignCapacityUah: {health_design * 1000}\n"
+                    "batteryCycleCount: 300\n"
                 )
             outer_files = {}
             if bms_design is not None:
                 outer_files["charge_logger.csv"] = (
-                    "time,bms_chg_full_design,bms_chg_full,bms_cycle_count,battery_soh\\n"
-                    f"2026-10-02 10:00:00,{bms_design},{int(bms_design * 0.82)},300,90\\n"
+                    "time,bms_chg_full_design,bms_chg_full,bms_cycle_count,battery_soh\n"
+                    f"2026-10-02 10:00:00,{bms_design},{int(bms_design * 0.82)},300,90\n"
                 )
             with tempfile.TemporaryDirectory() as tmp:
                 path = _nested_zip(Path(tmp) / "profile.zip", inner_files, outer_files)
@@ -1090,6 +1090,7 @@ class EvidenceAndChargeLoggerTests(unittest.TestCase):
         self.assertEqual((estimate_profile.design_capacity, estimate_profile.design_capacity_source),
                          (6100, DESIGN_SOURCE_ESTIMATED))
         self.assertTrue(any("相差超过 30%" in warning for warning in estimate_profile.parse_warnings))
+
     def test_health_node_uses_last_snapshot_and_reports_changes(self):
         health = "\n".join([
             "batteryFullChargeDesignCapacityUah: 0",
