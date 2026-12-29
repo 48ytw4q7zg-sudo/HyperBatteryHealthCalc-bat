@@ -1152,7 +1152,7 @@ class CliExportTests(unittest.TestCase):
 
         self.assertTrue(info.has_design_capacity, "ordinary bugreport data should still parse")
         self.assertIsNone(info.bms_full_capacity)
-        self.assertTrue(any("charge_logger 外层成员解压后过大" in item for item in info.parse_warnings))
+        self.assertTrue(any("charge_logger 解析失败" in item and "ValueError" in item for item in info.parse_warnings))
 
     def test_extractor_rejects_too_many_nested_archives_before_decompression(self):
         with tempfile.TemporaryDirectory() as tmp:
