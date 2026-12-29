@@ -1137,6 +1137,23 @@ class CliExportTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "成员数量超过安全上限"):
                     BatteryExtractor().extract(report_path)
 
+    def test_extractor_skips_oversized_outer_charge_logger_member(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "oversized-charge-logger.zip"
+            with zipfile.ZipFile(report_path, "w") as archive:
+                archive.writestr("bugreport-synth.txt", _WEAK_EVIDENCE_BUGREPORT)
+                archive.writestr(
+                    "charge_logger.csv",
+                    "time,bms_chg_full,bms_chg_full_design,bms_cycle_count\\n"
+                    + "2026-01-01 00:00:00,5000000,5600000,900\\n" * 20,
+                )
+            with patch.object(BatteryExtractor, "_MAX_CHARGE_LOG_MEMBER_BYTES", 64):
+                info = BatteryExtractor().extract(report_path)
+
+        self.assertTrue(info.has_design_capacity, "ordinary bugreport data should still parse")
+        self.assertIsNone(info.bms_full_capacity)
+        self.assertTrue(any("charge_logger 外层成员解压后过大" in item for item in info.parse_warnings))
+
     def test_extractor_rejects_too_many_nested_archives_before_decompression(self):
         with tempfile.TemporaryDirectory() as tmp:
             report_path = Path(tmp) / "many-nested.zip"
