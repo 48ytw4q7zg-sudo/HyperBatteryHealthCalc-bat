@@ -1008,7 +1008,7 @@ class EvidenceAndChargeLoggerTests(unittest.TestCase):
         csv_text = format_batch_summary_csv([
             ("=HYPERLINK(1).zip", None, "ZIP 文件损坏或格式不正确"),
             ("  =HYPERLINK(2).zip", None, "带空格前缀"),
-            ("\\t=HYPERLINK(3).zip", None, "带制表符前缀"),
+            ("\t=HYPERLINK(3).zip", None, "带制表符前缀"),
         ])
         self.assertIn("'=HYPERLINK(1).zip", csv_text)
         self.assertIn("'=HYPERLINK(2).zip", csv_text)
