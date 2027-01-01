@@ -136,6 +136,9 @@ class BatteryInfo:
     max_charging_voltage_mv: Optional[int] = None
     device_name: Optional[str] = None
     device_codename: Optional[str] = None
+    # Internal, caller-supplied stable device key; never parsed from/exported as a raw serial.
+    # Model/codename/build identifiers are shared by different physical handsets and are not identity.
+    device_identity_key: Optional[str] = field(default=None, repr=False)
     build_id: Optional[str] = None
     build_incremental: Optional[str] = None
     report_time: Optional[str] = None
@@ -2580,11 +2583,14 @@ def _batch_trend_fields(results) -> list[list[str]]:
     for index, (name, info, error) in enumerate(results):
         if info is None:
             continue
-        device = str(info.device_codename or info.device_name or "").strip().casefold()
+        # Only compare when an upstream caller supplies a stable, trusted key for
+        # the same physical handset. Product model / codename / build are not unique
+        # and must never be used to merge two different phones' history.
+        device = str(info.device_identity_key or "").strip()
         report_time = str(info.report_time or "").strip()
         fields[index][0] = report_time
         if not device:
-            fields[index][5] = "无法比较：缺少设备标识"
+            fields[index][5] = "无法比较：缺少设备级唯一标识（型号/代号不足以识别同一台设备）"
             continue
         if not report_time:
             fields[index][5] = "无法比较：缺少报告时间"
@@ -2619,7 +2625,12 @@ def _batch_trend_fields(results) -> list[list[str]]:
                 and older_design > 0 and current_design > 0
                 and abs(current_design - older_design) / max(current_design, older_design) <= 0.03
             )
-            if (same_design_basis and older.health_percentage is not None
+            same_current_basis = (
+                older.current_capacity_source != "未检测到"
+                and older.current_capacity_source == info.current_capacity_source
+            )
+            if (same_design_basis and same_current_basis
+                    and older.health_percentage is not None
                     and info.health_percentage is not None):
                 delta = info.health_percentage - older.health_percentage
                 fields[index][2] = f"{delta:+.2f}"
@@ -2705,7 +2716,7 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
 def _csv_safe(value: str) -> str:
     # Excel may ignore leading whitespace/control characters before formulas.
     # Keep the original cell value intact after the protective apostrophe.
-    probe = value.lstrip(" \\t\\r\\n\\ufeff\\x00\\x0b\\x0c")
+    probe = value.lstrip(" \t\r\n\ufeff\x00\x0b\x0c")
     return f"'{value}" if probe.startswith(_CSV_FORMULA_PREFIXES) else value
 
 
