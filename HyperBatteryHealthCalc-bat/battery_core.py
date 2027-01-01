@@ -2628,7 +2628,10 @@ def batch_summary_rows(results) -> list[list[str]]:
     rows = []
     for index, (name, info, error) in enumerate(results):
         if info is None:
-            rows.append([name, "", "", "", "", "", "", "", f"失败：{error}", *trends[index]])
+            failure = f"失败：{error}"
+            # Preserve the legacy contract: the failure reason remains the
+            # final cell, while the expanded trend columns keep their width.
+            rows.append([name, "", "", "", "", "", "", "", failure, *trends[index][:-1], failure])
             continue
         pct = info.health_percentage
         rows.append([
