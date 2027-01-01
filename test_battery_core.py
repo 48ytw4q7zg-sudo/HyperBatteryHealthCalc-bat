@@ -1005,8 +1005,14 @@ class EvidenceAndChargeLoggerTests(unittest.TestCase):
         self.assertEqual(battery_core.redacted_fingerprint({"name": "张三.zip", "bytes": 1}, "文件3")["name"], "文件3")
 
     def test_batch_csv_neutralizes_formula_cells(self):
-        csv_text = format_batch_summary_csv([("=HYPERLINK(1).zip", None, "ZIP 文件损坏或格式不正确")])
+        csv_text = format_batch_summary_csv([
+            ("=HYPERLINK(1).zip", None, "ZIP 文件损坏或格式不正确"),
+            ("  =HYPERLINK(2).zip", None, "带空格前缀"),
+            ("\\t=HYPERLINK(3).zip", None, "带制表符前缀"),
+        ])
         self.assertIn("'=HYPERLINK(1).zip", csv_text)
+        self.assertIn("'=HYPERLINK(2).zip", csv_text)
+        self.assertIn("'=HYPERLINK(3).zip", csv_text)
 
     def test_manual_design_capacity_overrides_and_clears_downgrade_warning(self):
         info = self.extract({"bugreport-synth.txt": _WEAK_EVIDENCE_BUGREPORT})
