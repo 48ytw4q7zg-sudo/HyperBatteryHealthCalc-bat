@@ -2669,12 +2669,14 @@ def format_batch_summary(results) -> str:
     return "\n".join(lines)
 
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
 
 
 def _csv_safe(value: str) -> str:
-    # 以公式字符开头的单元格（例如文件名）加前导单引号，防止 Excel 当作公式执行。
-    return f"'{value}" if value.startswith(_CSV_FORMULA_PREFIXES) else value
+    # Excel may ignore leading whitespace/control characters before formulas.
+    # Keep the original cell value intact after the protective apostrophe.
+    probe = value.lstrip(" \\t\\r\\n\\ufeff\\x00\\x0b\\x0c")
+    return f"'{value}" if probe.startswith(_CSV_FORMULA_PREFIXES) else value
 
 
 def format_batch_summary_csv(results) -> str:
