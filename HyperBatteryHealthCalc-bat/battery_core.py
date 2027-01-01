@@ -139,6 +139,7 @@ class BatteryInfo:
     # Internal, caller-supplied stable device key; never parsed from/exported as a raw serial.
     # Model/codename/build identifiers are shared by different physical handsets and are not identity.
     device_identity_key: Optional[str] = field(default=None, repr=False)
+    device_identity_ambiguous: bool = field(default=False, repr=False)
     build_id: Optional[str] = None
     build_incremental: Optional[str] = None
     report_time: Optional[str] = None
@@ -1243,6 +1244,7 @@ class BatteryExtractor:
     _RE_MARKET_NAME = re.compile(r'\[ro\.product\.marketname\]:\s*\[([^\]]+)\]')
     _RE_MODEL = re.compile(r'\[ro\.product\.model\]:\s*\[([^\]]+)\]')
     _RE_DEVICE_CODENAME = re.compile(r'\[ro\.product\.device\]:\s*\[([^\]]+)\]')
+    _RE_DEVICE_SERIAL = re.compile(r'\[(?:ro\.serialno|ro\.boot\.serialno)\]:\s*\[([^\]]+)\]', re.I)
     _RE_BUILD_ID = re.compile(r'\[ro\.build\.id\]:\s*\[([^\]]+)\]')
     _RE_BUILD_INCREMENTAL = re.compile(r'\[ro\.(?:build\.version|mi\.os\.version)\.incremental\]:\s*\[([^\]]+)\]')
     _RE_REPORT_TIME = re.compile(r'== dumpstate:\s*(.+)')
@@ -1747,6 +1749,28 @@ class BatteryExtractor:
                 info.report_time = file_report_time
 
     def _parse_property_line(self, line: str, info: BatteryInfo) -> bool:
+        serial_match = self._RE_DEVICE_SERIAL.search(line)
+        if serial_match:
+            # Keep only a deterministic one-way grouping key. Raw hardware serials
+            # are neither retained on BatteryInfo nor included in reports/CSV output.
+            serial = serial_match.group(1).strip()
+            placeholder = serial.casefold() in {
+                "", "unknown", "none", "null", "n/a", "not set", "0", "0000000000"
+            }
+            if not placeholder and 4 <= len(serial) <= 128 and all(ch.isprintable() for ch in serial):
+                digest = hashlib.sha256(
+                    b"HyperBatteryHealthCalc/device-identity/v1\\0" + serial.encode("utf-8")
+                ).hexdigest()
+                if info.device_identity_key is None and not info.device_identity_ambiguous:
+                    info.device_identity_key = digest
+                elif info.device_identity_key is not None and info.device_identity_key != digest:
+                    info.device_identity_key = None
+                    info.device_identity_ambiguous = True
+                    info.parse_warnings.append(
+                        "诊断包包含互相冲突的设备序列号属性，已禁用跨报告设备趋势比较"
+                    )
+            return True
+
         if info.device_name is None:
             m = self._RE_MARKET_NAME.search(line) or self._RE_MODEL.search(line)
             if m:
