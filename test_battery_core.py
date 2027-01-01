@@ -1010,7 +1010,7 @@ class EvidenceAndChargeLoggerTests(unittest.TestCase):
 
         # Spreadsheet applications may ignore leading whitespace/BOM before
         # formula markers; the exported value must still be forced to text.
-        for value in ("  =1+1", "\\t@SUM(1,2)", "\\ufeff+1", "\\r-1"):
+        for value in ("  =1+1", "\t@SUM(1,2)", "\ufeff+1", "\r-1", "\x00=1+1", "\v=1+1", "\f=1+1"):
             self.assertEqual(battery_core._csv_safe(value), "'" + value)
         self.assertEqual(battery_core._csv_safe("ordinary model name"), "ordinary model name")
 
@@ -1347,6 +1347,7 @@ class CliExportTests(unittest.TestCase):
             min_learned_capacity=4500,
             device_name="Test Phone",
             device_codename="phone-a",
+            device_identity_key="trusted-device-hash-a",
             report_time="2026-10-01 10:00:00",
             bms_full_capacity=4800,
             bms_cycle_count=150,
@@ -1358,6 +1359,7 @@ class CliExportTests(unittest.TestCase):
             min_learned_capacity=4400,
             device_name="Test Phone",
             device_codename="phone-a",
+            device_identity_key="trusted-device-hash-a",
             report_time="2026-12-01 10:00:00",
             bms_full_capacity=4650,
             bms_cycle_count=155,
@@ -1369,6 +1371,7 @@ class CliExportTests(unittest.TestCase):
             min_learned_capacity=4900,
             device_name="Another Phone",
             device_codename="phone-b",
+            device_identity_key="trusted-device-hash-b",
             report_time="2026-11-01 10:00:00",
             bms_full_capacity=4950,
             bms_cycle_count=20,
@@ -1382,6 +1385,8 @@ class CliExportTests(unittest.TestCase):
         self.assertEqual(rows[1][9], "2026-12-01 10:00:00")
         self.assertEqual(rows[1][10], "older.zip")
         self.assertEqual(rows[1][11], "-2.00")
+        self.assertEqual(len(rows[1]), len(battery_core._BATCH_COLUMNS))
+        self.assertEqual(len(rows[2]), len(battery_core._BATCH_COLUMNS))
         self.assertEqual(rows[1][12], "-150")
         self.assertEqual(rows[1][13], "+5")
         self.assertIn("同设备报告", rows[1][14])
@@ -1468,6 +1473,68 @@ class CliExportTests(unittest.TestCase):
         self.assertEqual(info.bms_cycle_count, 928)
         self.assertEqual(info.design_capacity_source, DESIGN_SOURCE_BMS)
         self.assertIsNotNone(info.health_percentage)
+
+
+    def test_batch_trends_never_group_two_devices_by_shared_model_or_codename(self):
+        first = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_source="manual",
+            min_learned_capacity=4500,
+            device_name="Same Model",
+            device_codename="same-codename",
+            report_time="2026-10-01 10:00:00",
+        )
+        second = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_source="manual",
+            min_learned_capacity=4300,
+            device_name="Same Model",
+            device_codename="same-codename",
+            report_time="2026-12-01 10:00:00",
+        )
+
+        rows = batch_summary_rows([("phone-a.zip", first, None), ("phone-b.zip", second, None)])
+
+        self.assertEqual(rows[1][10], "")
+        self.assertEqual(rows[1][11], "")
+        self.assertIn("缺少设备级唯一标识", rows[0][14])
+        self.assertIn("缺少设备级唯一标识", rows[1][14])
+
+    def test_health_delta_requires_matching_current_capacity_source(self):
+        older = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_source="manual",
+            min_learned_capacity=4500,
+            device_identity_key="same-verified-device",
+            report_time="2026-10-01 10:00:00",
+            bms_full_capacity=4800,
+            bms_cycle_count=150,
+        )
+        newer = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_source="manual",
+            charge_counter=4400,
+            battery_level=100,
+            battery_scale=100,
+            device_identity_key="same-verified-device",
+            report_time="2026-12-01 10:00:00",
+            bms_full_capacity=4650,
+            bms_cycle_count=155,
+        )
+
+        rows = batch_summary_rows([("older.zip", older, None), ("newer.zip", newer, None)])
+
+        self.assertEqual(rows[1][11], "", "a learned-capacity to charge-counter switch is not comparable")
+        self.assertEqual(rows[1][12], "-150", "independent BMS full-capacity trend remains comparable")
+        self.assertEqual(rows[1][13], "+5")
+
+    def test_batch_failure_row_preserves_final_error_cell_and_column_width(self):
+        rows = batch_summary_rows([
+            ("broken.zip", None, "ZIP 文件损坏或格式不正确"),
+        ])
+        self.assertEqual(len(rows[0]), len(battery_core._BATCH_COLUMNS))
+        self.assertEqual(rows[0][-1], "失败：ZIP 文件损坏或格式不正确")
+
 
 if __name__ == "__main__":
     unittest.main()
