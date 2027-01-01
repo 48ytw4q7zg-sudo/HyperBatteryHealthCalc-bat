@@ -28,7 +28,7 @@ jobs:
       upload-sarif: true
       # Initial baseline mode: publish findings without blocking unrelated PRs.
       # After triage/remediation, change to true for a blocking security gate.
-      fail-on-vuln: false
+      fail-on-vuln: true
     permissions:
       actions: read
       contents: read
