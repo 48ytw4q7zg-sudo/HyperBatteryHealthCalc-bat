@@ -1759,7 +1759,7 @@ class BatteryExtractor:
             }
             if not placeholder and 4 <= len(serial) <= 128 and all(ch.isprintable() for ch in serial):
                 digest = hashlib.sha256(
-                    b"HyperBatteryHealthCalc/device-identity/v1\\0" + serial.encode("utf-8")
+                    b"HyperBatteryHealthCalc/device-identity/v1:" + serial.encode("utf-8")
                 ).hexdigest()
                 if info.device_identity_key is None and not info.device_identity_ambiguous:
                     info.device_identity_key = digest
