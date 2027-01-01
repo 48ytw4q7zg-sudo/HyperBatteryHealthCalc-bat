@@ -39,7 +39,7 @@ from battery_core import (  # noqa: E402
 
 
 class BatteryCoreTests(unittest.TestCase):
-    def _build_nested_report(self, path: Path) -> None:
+    def _build_nested_report(self, path: Path, serial: str | None = None) -> None:
         inner_buffer = io.BytesIO()
         with zipfile.ZipFile(inner_buffer, "w") as inner:
             inner.writestr(
@@ -54,6 +54,7 @@ class BatteryCoreTests(unittest.TestCase):
                 "dump/bugreport-demo.txt",
                 "\n".join([
                     "[ro.product.marketname]: [Xiaomi Test Phone]",
+                    *([f"[ro.serialno]: [{serial}]", f"[ro.boot.serialno]: [{serial}]"] if serial else []),
                     "== dumpstate: 2026-06-26 12:34:56",
                     "Statistics since last charge:",
                     "  Estimated battery capacity: 4680.5 mAh",
@@ -1534,6 +1535,38 @@ class CliExportTests(unittest.TestCase):
         ])
         self.assertEqual(len(rows[0]), len(battery_core._BATCH_COLUMNS))
         self.assertEqual(rows[0][-1], "失败：ZIP 文件损坏或格式不正确")
+
+
+
+    def test_extractor_derives_stable_internal_device_key_without_exporting_serial(self):
+        serial = "SYNTHETIC-HARDWARE-SERIAL-ONLY"
+        with tempfile.TemporaryDirectory() as tmp:
+            first_path = Path(tmp) / "first-report.zip"
+            second_path = Path(tmp) / "second-report.zip"
+            self._build_nested_report(first_path, serial=serial)
+            self._build_nested_report(second_path, serial=serial)
+
+            first = BatteryExtractor().extract(first_path)
+            second = BatteryExtractor().extract(second_path)
+
+        self.assertIsNotNone(first.device_identity_key)
+        self.assertEqual(first.device_identity_key, second.device_identity_key)
+        payload = build_report_payload(first)
+        serialized = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn(serial, serialized)
+        self.assertNotIn("device_identity_key", serialized)
+        self.assertNotIn(serial, repr(first))
+
+    def test_conflicting_serial_properties_disable_device_grouping(self):
+        extractor = BatteryExtractor()
+        info = BatteryInfo()
+        extractor._parse_property_line("[ro.serialno]: [SYNTHETIC-SERIAL-A]", info)
+        self.assertIsNotNone(info.device_identity_key)
+        extractor._parse_property_line("[ro.boot.serialno]: [SYNTHETIC-SERIAL-B]", info)
+
+        self.assertIsNone(info.device_identity_key)
+        self.assertTrue(info.device_identity_ambiguous)
+        self.assertTrue(any("互相冲突" in warning for warning in info.parse_warnings))
 
 
 if __name__ == "__main__":
