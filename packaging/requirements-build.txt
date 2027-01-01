@@ -1,3 +1,4 @@
 # Build tools only. The portable application uses the bundled standard library.
 # Exact resolved dependency versions are recorded beside every build's evidence.
-pyinstaller==6.22.2
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
