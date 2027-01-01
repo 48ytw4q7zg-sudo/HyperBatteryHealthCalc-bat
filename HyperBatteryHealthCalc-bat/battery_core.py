@@ -1148,6 +1148,7 @@ class _ExtractRun:
         self.cancel_event = cancel_event
         self.started = time.perf_counter()
         self.bytes_read = 0
+        self.expanded_bytes = 0
         self.entries = 0
         self.health_files = 0
         self.report_time_from_stats = False
@@ -1157,6 +1158,16 @@ class _ExtractRun:
     def check(self) -> None:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise ExtractionCancelled("用户已取消解析")
+
+    def account_expanded_bytes(self, size: int, limit: int, label: str) -> None:
+        if size < 0:
+            raise ValueError(f"{label} has invalid expanded size")
+        self.expanded_bytes += size
+        if self.expanded_bytes > limit:
+            raise ValueError(
+                f"{label} exceeds the cumulative extraction budget: "
+                f"{self.expanded_bytes} > {limit}"
+            )
 
     def begin(self, entry: str) -> None:
         self.entries += 1
@@ -1320,6 +1331,7 @@ class BatteryExtractor:
 
     # Bound nested-archive disk use; real Xiaomi bugreports stay well below this.
     _MAX_INNER_ZIP_BYTES = 512 * 1024 * 1024
+    _MAX_TOTAL_EXPANDED_BYTES = 1024 * 1024 * 1024
     _MAX_CHARGE_LOG_MEMBER_BYTES = 512 * 1024 * 1024
     # Protect zipfile's central-directory allocation and repeated nested-archive work.
     _MAX_ARCHIVE_ENTRIES = 50_000
@@ -1338,13 +1350,17 @@ class BatteryExtractor:
 
     def _copy_zip_entry_bounded(self, zf: zipfile.ZipFile, name: str, destination, run: _ExtractRun) -> None:
         """把内层归档流式解压到已打开的临时文件，峰值内存与归档大小无关。"""
-        info = zf.getinfo(name)
+        matches = [item for item in zf.infolist() if item.filename == name]
+        if len(matches) != 1:
+            raise ValueError(f'内层归档名称不唯一或不存在: {name}')
+        info = matches[0]
         declared = int(getattr(info, 'file_size', 0) or 0)
         if declared > self._MAX_INNER_ZIP_BYTES:
             raise ValueError(f'内层归档过大: {declared} bytes')
+        run.account_expanded_bytes(declared, self._MAX_TOTAL_EXPANDED_BYTES, "内层 ZIP 累计解压")
         run.begin(name)
         copied = 0
-        with zf.open(name) as source:
+        with zf.open(info) as source:
             while True:
                 chunk = source.read(1024 * 1024)
                 if not chunk:
@@ -1444,6 +1460,12 @@ class BatteryExtractor:
     def _parse_bundle_payload(self, zf: zipfile.ZipFile, info: BatteryInfo, run: Optional[_ExtractRun] = None) -> bool:
         run = run or _ExtractRun()
         entries = zf.infolist()
+        seen_names: set[str] = set()
+        for entry in entries:
+            duplicate_key = entry.filename.replace('\\', '/').casefold().rstrip('/')
+            if duplicate_key in seen_names:
+                raise ValueError(f'诊断归档成员名称重复或大小写冲突: {entry.filename}')
+            seen_names.add(duplicate_key)
         if len(entries) > self._MAX_ARCHIVE_ENTRIES:
             raise ValueError(
                 f'诊断归档成员数量超过安全上限: {len(entries)} > {self._MAX_ARCHIVE_ENTRIES}'
@@ -1510,8 +1532,13 @@ class BatteryExtractor:
             )
         candidates = []
         skipped = []
+        seen_names: set[str] = set()
         for entry in entries:
             name = entry.filename
+            duplicate_key = name.replace('\\', '/').casefold().rstrip('/')
+            if duplicate_key in seen_names:
+                raise ValueError(f'ZIP 成员名称重复或大小写冲突: {name}')
+            seen_names.add(duplicate_key)
             if not name or name.endswith('/') or not name.lower().endswith('.zip'):
                 continue
             base = name.replace('\\', '/').rsplit('/', 1)[-1].lower()
@@ -2098,6 +2125,9 @@ class BatteryExtractor:
                             continue
                         if member.size > self._MAX_CHARGE_LOG_MEMBER_BYTES:
                             continue
+                        run.account_expanded_bytes(
+                            member.size, self._MAX_TOTAL_EXPANDED_BYTES, "charge_logger 累计解压"
+                        )
                         stream = archive.extractfile(member)
                         if stream is None:
                             continue

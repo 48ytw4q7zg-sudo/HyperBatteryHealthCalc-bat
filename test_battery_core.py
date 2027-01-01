@@ -1202,6 +1202,55 @@ class CliExportTests(unittest.TestCase):
         self.assertEqual(result, 1)
 
 
+    def test_outer_zip_rejects_duplicate_and_case_colliding_member_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "duplicate-members.zip"
+            with patch("warnings.warn"):
+                with zipfile.ZipFile(report_path, "w") as outer:
+                    outer.writestr("nested-diagnostic.zip", b"first")
+                    outer.writestr("NESTED-DIAGNOSTIC.ZIP", b"second")
+            with zipfile.ZipFile(report_path) as outer:
+                with self.assertRaisesRegex(ValueError, "成员名称重复或大小写冲突"):
+                    BatteryExtractor._find_inner_zips(outer)
+
+    def test_inner_zip_rejects_duplicate_member_names_before_parsing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inner_buffer = io.BytesIO()
+            with patch("warnings.warn"):
+                with zipfile.ZipFile(inner_buffer, "w", zipfile.ZIP_DEFLATED) as inner:
+                    inner.writestr("bugreport-synth.txt", _WEAK_EVIDENCE_BUGREPORT)
+                    inner.writestr("BUGREPORT-SYNTH.TXT", _WEAK_EVIDENCE_BUGREPORT)
+            report_path = Path(tmp) / "duplicate-inner.zip"
+            with zipfile.ZipFile(report_path, "w") as outer:
+                outer.writestr("nested-diagnostic.zip", inner_buffer.getvalue())
+            with self.assertRaisesRegex(ValueError, "成员名称重复或大小写冲突"):
+                BatteryExtractor().extract(report_path)
+
+    def test_extractor_enforces_cumulative_nested_zip_expansion_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "over-budget.zip"
+            _nested_zip(report_path, {"bugreport-synth.txt": _WEAK_EVIDENCE_BUGREPORT})
+            with patch.object(BatteryExtractor, "_MAX_TOTAL_EXPANDED_BYTES", 1):
+                with self.assertRaisesRegex(ValueError, "累计解压"):
+                    BatteryExtractor().extract(report_path)
+
+    def test_extractor_accounts_nested_archives_against_one_shared_budget(self):
+        def inner_payload():
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as inner:
+                inner.writestr("bugreport-synth.txt", _WEAK_EVIDENCE_BUGREPORT)
+            return buffer.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "shared-budget.zip"
+            payload = inner_payload()
+            with zipfile.ZipFile(report_path, "w") as outer:
+                outer.writestr("nested-one.zip", payload)
+                outer.writestr("nested-two.zip", payload)
+            with patch.object(BatteryExtractor, "_MAX_TOTAL_EXPANDED_BYTES", len(payload) + 1):
+                info = BatteryExtractor().extract(report_path)
+        self.assertTrue(any("累计解压" in warning for warning in info.parse_warnings))
+
     def test_extractor_rejects_archives_with_excessive_central_directory_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
             report_path = Path(tmp) / "many-entries.zip"
