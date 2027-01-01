@@ -1285,12 +1285,12 @@ class CliExportTests(unittest.TestCase):
 
         entry = zipfile.ZipInfo("charge_logger.tar")
         entry.file_size = 3
-        with patch.object(battery_core.tarfile, "open", return_value=FakeTar()), \\
-                patch.object(BatteryExtractor, "_MAX_TAR_TOTAL_BYTES", 10):
-            with self.assertRaisesRegex(ValueError, "TAR 累计展开量超过安全上限"):
-                BatteryExtractor()._parse_charge_logger_entry(
-                    FakeZip(), entry, battery_core._BmsCollector(), battery_core._ExtractRun()
-                )
+        with patch.object(battery_core.tarfile, "open", return_value=FakeTar()):
+            with patch.object(BatteryExtractor, "_MAX_TAR_TOTAL_BYTES", 10):
+                with self.assertRaisesRegex(ValueError, "TAR 累计展开量超过安全上限"):
+                    BatteryExtractor()._parse_charge_logger_entry(
+                        FakeZip(), entry, battery_core._BmsCollector(), battery_core._ExtractRun()
+                    )
 
     def test_charge_logger_tar_member_count_is_bounded(self):
         class Member:
@@ -1320,12 +1320,12 @@ class CliExportTests(unittest.TestCase):
 
         entry = zipfile.ZipInfo("charge_logger.tar")
         entry.file_size = 3
-        with patch.object(battery_core.tarfile, "open", return_value=FakeTar()), \\
-                patch.object(BatteryExtractor, "_MAX_TAR_MEMBERS", 1):
-            with self.assertRaisesRegex(ValueError, "TAR 成员数量超过安全上限"):
-                BatteryExtractor()._parse_charge_logger_entry(
-                    FakeZip(), entry, battery_core._BmsCollector(), battery_core._ExtractRun()
-                )
+        with patch.object(battery_core.tarfile, "open", return_value=FakeTar()):
+            with patch.object(BatteryExtractor, "_MAX_TAR_MEMBERS", 1):
+                with self.assertRaisesRegex(ValueError, "TAR 成员数量超过安全上限"):
+                    BatteryExtractor()._parse_charge_logger_entry(
+                        FakeZip(), entry, battery_core._BmsCollector(), battery_core._ExtractRun()
+                    )
 
     def test_extractor_rejects_too_many_nested_archives_before_decompression(self):
         with tempfile.TemporaryDirectory() as tmp:
