@@ -1150,6 +1150,9 @@ class _ExtractRun:
         self.bytes_read = 0
         self.entries = 0
         self.health_files = 0
+        # Cumulative across nested archives so 64 individually-valid ZIPs
+        # cannot expand into tens of gigabytes in one report.
+        self.nested_archive_bytes = 0
         self.report_time_from_stats = False
         self.current = ""
         self._last_emit = 0.0
@@ -1321,6 +1324,9 @@ class BatteryExtractor:
     # Bound nested-archive disk use; real Xiaomi bugreports stay well below this.
     _MAX_INNER_ZIP_BYTES = 512 * 1024 * 1024
     _MAX_CHARGE_LOG_MEMBER_BYTES = 512 * 1024 * 1024
+    _MAX_TOTAL_NESTED_ZIP_BYTES = 1024 * 1024 * 1024
+    _MAX_TAR_MEMBERS = 20_000
+    _MAX_TAR_TOTAL_BYTES = 1024 * 1024 * 1024
     # Protect zipfile's central-directory allocation and repeated nested-archive work.
     _MAX_ARCHIVE_ENTRIES = 50_000
     _MAX_NESTED_ARCHIVES = 64
@@ -1351,7 +1357,14 @@ class BatteryExtractor:
                     break
                 copied += len(chunk)
                 if copied > self._MAX_INNER_ZIP_BYTES:
-                    raise ValueError(f'内层归档解压后过大: {copied} bytes')
+                    raise ValueError(f'单个内层归档解压后过大: {copied} bytes')
+                total_copied = run.nested_archive_bytes + len(chunk)
+                if total_copied > self._MAX_TOTAL_NESTED_ZIP_BYTES:
+                    raise ValueError(
+                        f'内层归档累计解压量超过安全上限: '
+                        f'{total_copied} > {self._MAX_TOTAL_NESTED_ZIP_BYTES} bytes'
+                    )
+                run.nested_archive_bytes = total_copied
                 destination.write(chunk)
                 run.advance(len(chunk))
         destination.flush()
@@ -2092,11 +2105,28 @@ class BatteryExtractor:
             if kind == 'tar':
                 # 流式读取：tar 可能有几十 MB，不整包载入内存。
                 with tarfile.open(fileobj=raw, mode='r|*') as archive:
+                    member_count = 0
+                    total_member_bytes = 0
                     for member in archive:
                         run.check()
+                        member_count += 1
+                        if member_count > self._MAX_TAR_MEMBERS:
+                            raise ValueError(
+                                f"charge_logger TAR 成员数量超过安全上限: "
+                                f"{member_count} > {self._MAX_TAR_MEMBERS}"
+                            )
+                        member_size = int(getattr(member, "size", 0) or 0)
+                        if member_size < 0:
+                            raise ValueError("charge_logger TAR 含有负数成员长度")
+                        total_member_bytes += member_size
+                        if total_member_bytes > self._MAX_TAR_TOTAL_BYTES:
+                            raise ValueError(
+                                f"charge_logger TAR 累计展开量超过安全上限: "
+                                f"{total_member_bytes} > {self._MAX_TAR_TOTAL_BYTES} bytes"
+                            )
                         if not member.isfile() or not _is_charge_log_text(member.name):
                             continue
-                        if member.size > self._MAX_CHARGE_LOG_MEMBER_BYTES:
+                        if member_size > self._MAX_CHARGE_LOG_MEMBER_BYTES:
                             continue
                         stream = archive.extractfile(member)
                         if stream is None:
