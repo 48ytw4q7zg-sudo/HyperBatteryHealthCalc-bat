@@ -1389,5 +1389,85 @@ class CliExportTests(unittest.TestCase):
         self.assertEqual(rows[2][11], "")
         self.assertEqual(rows[2][13], "")
 
+
+    def test_zip_path_traversal_and_symlink_entries_do_not_escape_temp_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside_name = "battery-zip-escape-" + str(threading.get_ident())
+            outside = root.parent / outside_name
+            path = root / "hostile-report.zip"
+            try:
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("../" + outside_name + "/pwned.txt", "must not be extracted")
+                    symlink = zipfile.ZipInfo("../" + outside_name + "/android.hardware.health.txt")
+                    symlink.create_system = 3
+                    symlink.external_attr = (0o120777 << 16)
+                    archive.writestr(symlink, "target: ../../outside")
+                    archive.writestr("bugreport-synth.txt", _WEAK_EVIDENCE_BUGREPORT)
+                info = BatteryExtractor().extract(path)
+                self.assertIsNotNone(info.health_percentage)
+                self.assertFalse(outside.exists(),
+                    "the parser must read ZIP members as streams, never materialize archive paths")
+            finally:
+                if outside.exists():
+                    import shutil
+                    shutil.rmtree(outside, ignore_errors=True)
+
+    def test_tar_symlink_and_hardlink_members_are_ignored_while_regular_bms_log_parses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hostile-tar-report.zip"
+            outside = Path(tmp) / "escaped-by-tar.txt"
+            tar_buffer = io.BytesIO()
+            rows = [
+                "time,battery_soh,bms_chg_full,bms_chg_full_design,bms_cycle_count",
+                "2026-09-01 08:00:00,89,4077,6100,928",
+            ]
+            regular_data = ("\n".join(rows) + "\n").encode("utf-8")
+            with tarfile.open(fileobj=tar_buffer, mode="w") as archive:
+                symlink = tarfile.TarInfo("../escaped-by-tar.txt")
+                symlink.type = tarfile.SYMTYPE
+                symlink.linkname = str(outside)
+                archive.addfile(symlink)
+                hardlink = tarfile.TarInfo("charge_logger/hardlink.csv")
+                hardlink.type = tarfile.LNKTYPE
+                hardlink.linkname = "/etc/passwd"
+                archive.addfile(hardlink)
+                log_member = tarfile.TarInfo("charge_logger/charge_log_0.csv")
+                log_member.size = len(regular_data)
+                archive.addfile(log_member, io.BytesIO(regular_data))
+
+            with zipfile.ZipFile(path, "w") as outer:
+                outer.writestr("bugreport-synth.txt", _WEAK_EVIDENCE_BUGREPORT)
+                outer.writestr("FS/data/vendor/charge_logger.tar", tar_buffer.getvalue())
+
+            info = BatteryExtractor().extract(path)
+            self.assertEqual(info.bms_soh, 89.0)
+            self.assertEqual(info.bms_full_capacity, 4077.0)
+            self.assertEqual(info.bms_cycle_count, 928)
+            self.assertFalse(outside.exists(),
+                "TAR symlinks and hardlinks must never be followed or materialized")
+
+    def test_representative_android_report_layout_remains_compatible_with_nested_zip_and_vendor_tar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = _nested_zip(
+                Path(tmp) / "bugreport-2026-09-01.zip",
+                {
+                    "bugreport-2026-09-01.txt": _WEAK_EVIDENCE_BUGREPORT,
+                    "FS/data/misc/health/health.txt": (
+                        "healthInfo:\\n  batteryFullCharge: 6100000\\n"
+                        "  batteryChargeCounter: 4077000\\n"
+                    ),
+                },
+                {
+                    "FS/data/vendor/charge_logger.tar": _charge_logger_tar(_BMS_ROWS),
+                },
+                inner_name="FS/data/misc/bugreport-nested.zip",
+            )
+            info = BatteryExtractor().extract(report_path)
+        self.assertTrue(info.has_design_capacity)
+        self.assertEqual(info.bms_cycle_count, 928)
+        self.assertEqual(info.design_capacity_source, DESIGN_SOURCE_BMS)
+        self.assertIsNotNone(info.health_percentage)
+
 if __name__ == "__main__":
     unittest.main()
