@@ -39,7 +39,7 @@ from battery_core import (  # noqa: E402
 
 
 class BatteryCoreTests(unittest.TestCase):
-    def _build_nested_report(self, path: Path) -> None:
+    def _build_nested_report(self, path: Path, serial: str | None = None) -> None:
         inner_buffer = io.BytesIO()
         with zipfile.ZipFile(inner_buffer, "w") as inner:
             inner.writestr(
@@ -54,6 +54,7 @@ class BatteryCoreTests(unittest.TestCase):
                 "dump/bugreport-demo.txt",
                 "\n".join([
                     "[ro.product.marketname]: [Xiaomi Test Phone]",
+                    *([f"[ro.serialno]: [{serial}]", f"[ro.boot.serialno]: [{serial}]"] if serial else []),
                     "== dumpstate: 2026-06-26 12:34:56",
                     "Statistics since last charge:",
                     "  Estimated battery capacity: 4680.5 mAh",
@@ -1008,6 +1009,12 @@ class EvidenceAndChargeLoggerTests(unittest.TestCase):
         csv_text = format_batch_summary_csv([("=HYPERLINK(1).zip", None, "ZIP 文件损坏或格式不正确")])
         self.assertIn("'=HYPERLINK(1).zip", csv_text)
 
+        # Spreadsheet applications may ignore leading whitespace/BOM before
+        # formula markers; the exported value must still be forced to text.
+        for value in ("  =1+1", "\t@SUM(1,2)", "\ufeff+1", "\r-1", "\x00=1+1", "\v=1+1", "\f=1+1"):
+            self.assertEqual(battery_core._csv_safe(value), "'" + value)
+        self.assertEqual(battery_core._csv_safe("ordinary model name"), "ordinary model name")
+
     def test_manual_design_capacity_overrides_and_clears_downgrade_warning(self):
         info = self.extract({"bugreport-synth.txt": _WEAK_EVIDENCE_BUGREPORT})
         self.assertTrue(any("已降级使用" in item for item in info.parse_warnings))
@@ -1229,6 +1236,98 @@ class CliExportTests(unittest.TestCase):
         self.assertIsNone(info.bms_full_capacity)
         self.assertTrue(any("charge_logger 解析失败" in item and "ValueError" in item for item in info.parse_warnings))
 
+    def test_nested_zip_total_expansion_budget_applies_across_archives(self):
+        def inner(name):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(name, _WEAK_EVIDENCE_BUGREPORT)
+            return buffer.getvalue()
+
+        first = inner("bugreport-first.txt")
+        second = inner("bugreport-second.txt")
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "nested-budget.zip"
+            with zipfile.ZipFile(report_path, "w") as outer:
+                outer.writestr("nested-first.zip", first)
+                outer.writestr("nested-second.zip", second)
+
+            total_limit = len(first) + len(second) - 1
+            with patch.object(BatteryExtractor, "_MAX_TOTAL_NESTED_ZIP_BYTES", total_limit):
+                info = BatteryExtractor().extract(report_path)
+
+        self.assertTrue(info.has_design_capacity, "first valid nested report remains usable")
+        self.assertTrue(any("内层归档累计解压量超过安全上限" in item for item in info.parse_warnings))
+
+    def test_charge_logger_tar_total_expansion_budget_is_enforced(self):
+        class Member:
+            def __init__(self, size):
+                self.name = "unrelated.bin"
+                self.size = size
+
+            def isfile(self):
+                return True
+
+        class FakeTar:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def __iter__(self):
+                return iter((Member(6), Member(6)))
+
+            def extractfile(self, _member):
+                raise AssertionError("non-text TAR members must not be extracted")
+
+        class FakeZip:
+            def open(self, _entry):
+                return io.BytesIO(b"tar")
+
+        entry = zipfile.ZipInfo("charge_logger.tar")
+        entry.file_size = 3
+        with patch.object(battery_core.tarfile, "open", return_value=FakeTar()):
+            with patch.object(BatteryExtractor, "_MAX_TAR_TOTAL_BYTES", 10):
+                with self.assertRaisesRegex(ValueError, "TAR 累计展开量超过安全上限"):
+                    BatteryExtractor()._parse_charge_logger_entry(
+                        FakeZip(), entry, battery_core._BmsCollector(), battery_core._ExtractRun()
+                    )
+
+    def test_charge_logger_tar_member_count_is_bounded(self):
+        class Member:
+            def __init__(self):
+                self.name = "unrelated.bin"
+                self.size = 1
+
+            def isfile(self):
+                return True
+
+        class FakeTar:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def __iter__(self):
+                return iter((Member(), Member()))
+
+            def extractfile(self, _member):
+                raise AssertionError("non-text TAR members must not be extracted")
+
+        class FakeZip:
+            def open(self, _entry):
+                return io.BytesIO(b"tar")
+
+        entry = zipfile.ZipInfo("charge_logger.tar")
+        entry.file_size = 3
+        with patch.object(battery_core.tarfile, "open", return_value=FakeTar()):
+            with patch.object(BatteryExtractor, "_MAX_TAR_MEMBERS", 1):
+                with self.assertRaisesRegex(ValueError, "TAR 成员数量超过安全上限"):
+                    BatteryExtractor()._parse_charge_logger_entry(
+                        FakeZip(), entry, battery_core._BmsCollector(), battery_core._ExtractRun()
+                    )
+
     def test_extractor_rejects_too_many_nested_archives_before_decompression(self):
         with tempfile.TemporaryDirectory() as tmp:
             report_path = Path(tmp) / "many-nested.zip"
@@ -1239,6 +1338,235 @@ class CliExportTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "内嵌 ZIP 数量超过安全上限"):
                     BatteryExtractor().extract(report_path)
 
+
+
+    def test_batch_summary_compares_only_same_device_reports_with_compatible_metrics(self):
+        older = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_auto=False,
+            design_capacity_source="manual",
+            min_learned_capacity=4500,
+            device_name="Test Phone",
+            device_codename="phone-a",
+            device_identity_key="trusted-device-hash-a",
+            report_time="2026-10-01 10:00:00",
+            bms_full_capacity=4800,
+            bms_cycle_count=150,
+        )
+        newer = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_auto=False,
+            design_capacity_source="manual",
+            min_learned_capacity=4400,
+            device_name="Test Phone",
+            device_codename="phone-a",
+            device_identity_key="trusted-device-hash-a",
+            report_time="2026-12-01 10:00:00",
+            bms_full_capacity=4650,
+            bms_cycle_count=155,
+        )
+        other_device = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_auto=False,
+            design_capacity_source="manual",
+            min_learned_capacity=4900,
+            device_name="Another Phone",
+            device_codename="phone-b",
+            device_identity_key="trusted-device-hash-b",
+            report_time="2026-11-01 10:00:00",
+            bms_full_capacity=4950,
+            bms_cycle_count=20,
+        )
+        rows = batch_summary_rows([
+            ("older.zip", older, None),
+            ("newer.zip", newer, None),
+            ("other.zip", other_device, None),
+        ])
+
+        self.assertEqual(rows[1][9], "2026-12-01 10:00:00")
+        self.assertEqual(rows[1][10], "older.zip")
+        self.assertEqual(rows[1][11], "-2.00")
+        self.assertEqual(len(rows[1]), len(battery_core._BATCH_COLUMNS))
+        self.assertEqual(len(rows[2]), len(battery_core._BATCH_COLUMNS))
+        self.assertEqual(rows[1][12], "-150")
+        self.assertEqual(rows[1][13], "+5")
+        self.assertIn("同设备报告", rows[1][14])
+        self.assertEqual(rows[2][10], "")
+        self.assertEqual(rows[2][11], "")
+        self.assertEqual(rows[2][13], "")
+
+
+    def test_zip_path_traversal_and_symlink_entries_do_not_escape_temp_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside_name = "battery-zip-escape-" + str(threading.get_ident())
+            outside = root.parent / outside_name
+            path = root / "hostile-report.zip"
+            try:
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("../" + outside_name + "/pwned.txt", "must not be extracted")
+                    symlink = zipfile.ZipInfo("../" + outside_name + "/android.hardware.health.txt")
+                    symlink.create_system = 3
+                    symlink.external_attr = (0o120777 << 16)
+                    archive.writestr(symlink, "target: ../../outside")
+                    archive.writestr("bugreport-synth.txt", _WEAK_EVIDENCE_BUGREPORT)
+                info = BatteryExtractor().extract(path)
+                self.assertIsNotNone(info.health_percentage)
+                self.assertFalse(outside.exists(),
+                    "the parser must read ZIP members as streams, never materialize archive paths")
+            finally:
+                if outside.exists():
+                    import shutil
+                    shutil.rmtree(outside, ignore_errors=True)
+
+    def test_tar_symlink_and_hardlink_members_are_ignored_while_regular_bms_log_parses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hostile-tar-report.zip"
+            outside = Path(tmp) / "escaped-by-tar.txt"
+            tar_buffer = io.BytesIO()
+            rows = [
+                "time,battery_soh,bms_chg_full,bms_chg_full_design,bms_cycle_count",
+                "2026-09-01 08:00:00,89,4077,6100,928",
+            ]
+            regular_data = ("\n".join(rows) + "\n").encode("utf-8")
+            with tarfile.open(fileobj=tar_buffer, mode="w") as archive:
+                symlink = tarfile.TarInfo("../escaped-by-tar.txt")
+                symlink.type = tarfile.SYMTYPE
+                symlink.linkname = str(outside)
+                archive.addfile(symlink)
+                hardlink = tarfile.TarInfo("charge_logger/hardlink.csv")
+                hardlink.type = tarfile.LNKTYPE
+                hardlink.linkname = "/etc/passwd"
+                archive.addfile(hardlink)
+                log_member = tarfile.TarInfo("charge_logger/charge_log_0.csv")
+                log_member.size = len(regular_data)
+                archive.addfile(log_member, io.BytesIO(regular_data))
+
+            with zipfile.ZipFile(path, "w") as outer:
+                outer.writestr("bugreport-synth.txt", _WEAK_EVIDENCE_BUGREPORT)
+                outer.writestr("FS/data/vendor/charge_logger.tar", tar_buffer.getvalue())
+
+            info = BatteryExtractor().extract(path)
+            self.assertEqual(info.bms_soh, 89.0)
+            self.assertEqual(info.bms_full_capacity, 4077.0)
+            self.assertEqual(info.bms_cycle_count, 928)
+            self.assertFalse(outside.exists(),
+                "TAR symlinks and hardlinks must never be followed or materialized")
+
+    def test_representative_android_report_layout_remains_compatible_with_nested_zip_and_vendor_tar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = _nested_zip(
+                Path(tmp) / "bugreport-2026-09-01.zip",
+                {
+                    "bugreport-2026-09-01.txt": _WEAK_EVIDENCE_BUGREPORT,
+                    "FS/data/misc/health/health.txt": (
+                        "healthInfo:\\n  batteryFullCharge: 6100000\\n"
+                        "  batteryChargeCounter: 4077000\\n"
+                    ),
+                },
+                {
+                    "FS/data/vendor/charge_logger.tar": _charge_logger_tar(_BMS_ROWS),
+                },
+                inner_name="FS/data/misc/bugreport-nested.zip",
+            )
+            info = BatteryExtractor().extract(report_path)
+        self.assertTrue(info.has_design_capacity)
+        self.assertEqual(info.bms_cycle_count, 928)
+        self.assertEqual(info.design_capacity_source, DESIGN_SOURCE_BMS)
+        self.assertIsNotNone(info.health_percentage)
+
+
+    def test_batch_trends_never_group_two_devices_by_shared_model_or_codename(self):
+        first = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_source="manual",
+            min_learned_capacity=4500,
+            device_name="Same Model",
+            device_codename="same-codename",
+            report_time="2026-10-01 10:00:00",
+        )
+        second = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_source="manual",
+            min_learned_capacity=4300,
+            device_name="Same Model",
+            device_codename="same-codename",
+            report_time="2026-12-01 10:00:00",
+        )
+
+        rows = batch_summary_rows([("phone-a.zip", first, None), ("phone-b.zip", second, None)])
+
+        self.assertEqual(rows[1][10], "")
+        self.assertEqual(rows[1][11], "")
+        self.assertIn("缺少设备级唯一标识", rows[0][14])
+        self.assertIn("缺少设备级唯一标识", rows[1][14])
+
+    def test_health_delta_requires_matching_current_capacity_source(self):
+        older = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_source="manual",
+            min_learned_capacity=4500,
+            device_identity_key="same-verified-device",
+            report_time="2026-10-01 10:00:00",
+            bms_full_capacity=4800,
+            bms_cycle_count=150,
+        )
+        newer = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_source="manual",
+            charge_counter=4400,
+            battery_level=100,
+            battery_scale=100,
+            device_identity_key="same-verified-device",
+            report_time="2026-12-01 10:00:00",
+            bms_full_capacity=4650,
+            bms_cycle_count=155,
+        )
+
+        rows = batch_summary_rows([("older.zip", older, None), ("newer.zip", newer, None)])
+
+        self.assertEqual(rows[1][11], "", "a learned-capacity to charge-counter switch is not comparable")
+        self.assertEqual(rows[1][12], "-150", "independent BMS full-capacity trend remains comparable")
+        self.assertEqual(rows[1][13], "+5")
+
+    def test_batch_failure_row_preserves_final_error_cell_and_column_width(self):
+        rows = batch_summary_rows([
+            ("broken.zip", None, "ZIP 文件损坏或格式不正确"),
+        ])
+        self.assertEqual(len(rows[0]), len(battery_core._BATCH_COLUMNS))
+        self.assertEqual(rows[0][-1], "失败：ZIP 文件损坏或格式不正确")
+
+
+
+    def test_extractor_derives_stable_internal_device_key_without_exporting_serial(self):
+        serial = "SYNTHETIC-HARDWARE-SERIAL-ONLY"
+        with tempfile.TemporaryDirectory() as tmp:
+            first_path = Path(tmp) / "first-report.zip"
+            second_path = Path(tmp) / "second-report.zip"
+            BatteryCoreTests()._build_nested_report(first_path, serial=serial)
+            BatteryCoreTests()._build_nested_report(second_path, serial=serial)
+
+            first = BatteryExtractor().extract(first_path)
+            second = BatteryExtractor().extract(second_path)
+
+        self.assertIsNotNone(first.device_identity_key)
+        self.assertEqual(first.device_identity_key, second.device_identity_key)
+        payload = build_report_payload(first)
+        serialized = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn(serial, serialized)
+        self.assertNotIn("device_identity_key", serialized)
+        self.assertNotIn(serial, repr(first))
+
+    def test_conflicting_serial_properties_disable_device_grouping(self):
+        extractor = BatteryExtractor()
+        info = BatteryInfo()
+        extractor._parse_property_line("[ro.serialno]: [SYNTHETIC-SERIAL-A]", info)
+        self.assertIsNotNone(info.device_identity_key)
+        extractor._parse_property_line("[ro.boot.serialno]: [SYNTHETIC-SERIAL-B]", info)
+
+        self.assertIsNone(info.device_identity_key)
+        self.assertTrue(info.device_identity_ambiguous)
+        self.assertTrue(any("互相冲突" in warning for warning in info.parse_warnings))
 
 
 if __name__ == "__main__":

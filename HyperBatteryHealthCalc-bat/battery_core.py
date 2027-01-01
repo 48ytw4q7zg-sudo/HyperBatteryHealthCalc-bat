@@ -136,6 +136,10 @@ class BatteryInfo:
     max_charging_voltage_mv: Optional[int] = None
     device_name: Optional[str] = None
     device_codename: Optional[str] = None
+    # Internal, caller-supplied stable device key; never parsed from/exported as a raw serial.
+    # Model/codename/build identifiers are shared by different physical handsets and are not identity.
+    device_identity_key: Optional[str] = field(default=None, repr=False)
+    device_identity_ambiguous: bool = field(default=False, repr=False)
     build_id: Optional[str] = None
     build_incremental: Optional[str] = None
     report_time: Optional[str] = None
@@ -1150,6 +1154,9 @@ class _ExtractRun:
         self.bytes_read = 0
         self.entries = 0
         self.health_files = 0
+        # Cumulative across nested archives so 64 individually-valid ZIPs
+        # cannot expand into tens of gigabytes in one report.
+        self.nested_archive_bytes = 0
         self.report_time_from_stats = False
         self.current = ""
         self._last_emit = 0.0
@@ -1237,6 +1244,7 @@ class BatteryExtractor:
     _RE_MARKET_NAME = re.compile(r'\[ro\.product\.marketname\]:\s*\[([^\]]+)\]')
     _RE_MODEL = re.compile(r'\[ro\.product\.model\]:\s*\[([^\]]+)\]')
     _RE_DEVICE_CODENAME = re.compile(r'\[ro\.product\.device\]:\s*\[([^\]]+)\]')
+    _RE_DEVICE_SERIAL = re.compile(r'\[(?:ro\.serialno|ro\.boot\.serialno)\]:\s*\[([^\]]+)\]', re.I)
     _RE_BUILD_ID = re.compile(r'\[ro\.build\.id\]:\s*\[([^\]]+)\]')
     _RE_BUILD_INCREMENTAL = re.compile(r'\[ro\.(?:build\.version|mi\.os\.version)\.incremental\]:\s*\[([^\]]+)\]')
     _RE_REPORT_TIME = re.compile(r'== dumpstate:\s*(.+)')
@@ -1321,6 +1329,9 @@ class BatteryExtractor:
     # Bound nested-archive disk use; real Xiaomi bugreports stay well below this.
     _MAX_INNER_ZIP_BYTES = 512 * 1024 * 1024
     _MAX_CHARGE_LOG_MEMBER_BYTES = 512 * 1024 * 1024
+    _MAX_TOTAL_NESTED_ZIP_BYTES = 1024 * 1024 * 1024
+    _MAX_TAR_MEMBERS = 20_000
+    _MAX_TAR_TOTAL_BYTES = 1024 * 1024 * 1024
     # Protect zipfile's central-directory allocation and repeated nested-archive work.
     _MAX_ARCHIVE_ENTRIES = 50_000
     _MAX_NESTED_ARCHIVES = 64
@@ -1351,7 +1362,14 @@ class BatteryExtractor:
                     break
                 copied += len(chunk)
                 if copied > self._MAX_INNER_ZIP_BYTES:
-                    raise ValueError(f'内层归档解压后过大: {copied} bytes')
+                    raise ValueError(f'单个内层归档解压后过大: {copied} bytes')
+                total_copied = run.nested_archive_bytes + len(chunk)
+                if total_copied > self._MAX_TOTAL_NESTED_ZIP_BYTES:
+                    raise ValueError(
+                        f'内层归档累计解压量超过安全上限: '
+                        f'{total_copied} > {self._MAX_TOTAL_NESTED_ZIP_BYTES} bytes'
+                    )
+                run.nested_archive_bytes = total_copied
                 destination.write(chunk)
                 run.advance(len(chunk))
         destination.flush()
@@ -1731,6 +1749,28 @@ class BatteryExtractor:
                 info.report_time = file_report_time
 
     def _parse_property_line(self, line: str, info: BatteryInfo) -> bool:
+        serial_match = self._RE_DEVICE_SERIAL.search(line)
+        if serial_match:
+            # Keep only a deterministic one-way grouping key. Raw hardware serials
+            # are neither retained on BatteryInfo nor included in reports/CSV output.
+            serial = serial_match.group(1).strip()
+            placeholder = serial.casefold() in {
+                "", "unknown", "none", "null", "n/a", "not set", "0", "0000000000"
+            }
+            if not placeholder and 4 <= len(serial) <= 128 and all(ch.isprintable() for ch in serial):
+                digest = hashlib.sha256(
+                    b"HyperBatteryHealthCalc/device-identity/v1:" + serial.encode("utf-8")
+                ).hexdigest()
+                if info.device_identity_key is None and not info.device_identity_ambiguous:
+                    info.device_identity_key = digest
+                elif info.device_identity_key is not None and info.device_identity_key != digest:
+                    info.device_identity_key = None
+                    info.device_identity_ambiguous = True
+                    info.parse_warnings.append(
+                        "诊断包包含互相冲突的设备序列号属性，已禁用跨报告设备趋势比较"
+                    )
+            return True
+
         if info.device_name is None:
             m = self._RE_MARKET_NAME.search(line) or self._RE_MODEL.search(line)
             if m:
@@ -2092,11 +2132,28 @@ class BatteryExtractor:
             if kind == 'tar':
                 # 流式读取：tar 可能有几十 MB，不整包载入内存。
                 with tarfile.open(fileobj=raw, mode='r|*') as archive:
+                    member_count = 0
+                    total_member_bytes = 0
                     for member in archive:
                         run.check()
+                        member_count += 1
+                        if member_count > self._MAX_TAR_MEMBERS:
+                            raise ValueError(
+                                f"charge_logger TAR 成员数量超过安全上限: "
+                                f"{member_count} > {self._MAX_TAR_MEMBERS}"
+                            )
+                        member_size = int(getattr(member, "size", 0) or 0)
+                        if member_size < 0:
+                            raise ValueError("charge_logger TAR 含有负数成员长度")
+                        total_member_bytes += member_size
+                        if total_member_bytes > self._MAX_TAR_TOTAL_BYTES:
+                            raise ValueError(
+                                f"charge_logger TAR 累计展开量超过安全上限: "
+                                f"{total_member_bytes} > {self._MAX_TAR_TOTAL_BYTES} bytes"
+                            )
                         if not member.isfile() or not _is_charge_log_text(member.name):
                             continue
-                        if member.size > self._MAX_CHARGE_LOG_MEMBER_BYTES:
+                        if member_size > self._MAX_CHARGE_LOG_MEMBER_BYTES:
                             continue
                         stream = archive.extractfile(member)
                         if stream is None:
@@ -2389,7 +2446,7 @@ class _BmsCollector:
 
 # ── 报告导出（JSON / 批量汇总 / 脱敏 / 指纹）────────────────────────────────
 
-_BATCH_COLUMNS = ("文件", "型号", "健康度", "证据强度", "设计容量来源", "循环次数", "BMS SoH", "统计窗口", "状态")
+_BATCH_COLUMNS = ("文件", "型号", "健康度", "证据强度", "设计容量来源", "循环次数", "BMS SoH", "统计窗口", "状态", "报告时间", "比较基准", "健康度变化(百分点)", "BMS满充容量变化(mAh)", "循环数变化", "比较说明")
 
 
 def file_fingerprint(path: Path) -> dict:
@@ -2542,12 +2599,104 @@ def build_report_payload(info: BatteryInfo, fingerprint: Optional[dict] = None) 
     }
 
 
-def batch_summary_rows(results) -> list[list[str]]:
-    """results: [(文件名, BatteryInfo | None, 错误文本 | None)] → 汇总表行。"""
-    rows = []
-    for name, info, error in results:
+def _batch_trend_fields(results) -> list[list[str]]:
+    """跨同设备报告比较趋势；缺少可比来源时明确留空，不混算不同口径。"""
+    fields = [["", "", "", "", "", ""] for _ in results]
+    groups: dict[str, list[tuple[int, str, BatteryInfo]]] = {}
+
+    for index, (name, info, error) in enumerate(results):
         if info is None:
-            rows.append([name, "", "", "", "", "", "", "", f"失败：{error}"])
+            continue
+        # Only compare when an upstream caller supplies a stable, trusted key for
+        # the same physical handset. Product model / codename / build are not unique
+        # and must never be used to merge two different phones' history.
+        device = str(info.device_identity_key or "").strip()
+        report_time = str(info.report_time or "").strip()
+        fields[index][0] = report_time
+        if not device:
+            fields[index][5] = "无法比较：缺少设备级唯一标识（型号/代号不足以识别同一台设备）"
+            continue
+        if not report_time:
+            fields[index][5] = "无法比较：缺少报告时间"
+            continue
+        groups.setdefault(device, []).append((index, str(name), info))
+
+    def bms_full_capacity(info: BatteryInfo):
+        if info.bms_full_capacity is not None:
+            return info.bms_full_capacity
+        points = [point for point in info.bms_history if point.full_mah is not None]
+        return points[-1].full_mah if points else None
+
+    for reports in groups.values():
+        reports.sort(key=lambda item: (str(item[2].report_time or ""), item[0]))
+        previous = None
+        for index, name, info in reports:
+            if previous is None:
+                fields[index][5] = "该设备首份有效报告"
+                previous = (name, info)
+                continue
+
+            previous_name, older = previous
+            fields[index][1] = previous_name
+            changes = []
+
+            older_design = older.design_capacity
+            current_design = info.design_capacity
+            same_design_basis = (
+                bool(older.design_capacity_source)
+                and older.design_capacity_source == info.design_capacity_source
+                and older_design is not None and current_design is not None
+                and older_design > 0 and current_design > 0
+                and abs(current_design - older_design) / max(current_design, older_design) <= 0.03
+            )
+            same_current_basis = (
+                older.current_capacity_source != "未检测到"
+                and older.current_capacity_source == info.current_capacity_source
+            )
+            if (same_design_basis and same_current_basis
+                    and older.health_percentage is not None
+                    and info.health_percentage is not None):
+                delta = info.health_percentage - older.health_percentage
+                fields[index][2] = f"{delta:+.2f}"
+                changes.append("健康度")
+
+            older_bms_full = bms_full_capacity(older)
+            current_bms_full = bms_full_capacity(info)
+            if older_bms_full is not None and current_bms_full is not None:
+                delta = current_bms_full - older_bms_full
+                fields[index][3] = f"{delta:+.0f}"
+                changes.append("BMS满充容量")
+
+            older_cycles = older.bms_cycle_count
+            current_cycles = info.bms_cycle_count
+            if older_cycles is not None and current_cycles is not None:
+                fields[index][4] = f"{current_cycles - older_cycles:+d}"
+                changes.append("BMS循环数")
+            elif (older.cycle_count is not None and info.cycle_count is not None
+                    and older.cycle_count_source
+                    and older.cycle_count_source == info.cycle_count_source):
+                fields[index][4] = f"{info.cycle_count - older.cycle_count:+d}"
+                changes.append("循环数")
+
+            fields[index][5] = (
+                "相对上一份同设备报告：" + "、".join(changes)
+                if changes else "无法比较：缺少同口径指标"
+            )
+            previous = (name, info)
+
+    return fields
+
+
+def batch_summary_rows(results) -> list[list[str]]:
+    """results: [(文件名, BatteryInfo | None, 错误文本 | None)] → 汇总及跨报告趋势行。"""
+    trends = _batch_trend_fields(results)
+    rows = []
+    for index, (name, info, error) in enumerate(results):
+        if info is None:
+            failure = f"失败：{error}"
+            # Preserve the legacy contract: the failure reason remains the
+            # final cell, while the expanded trend columns keep their width.
+            rows.append([name, "", "", "", "", "", "", "", failure, *trends[index][:-1], failure])
             continue
         pct = info.health_percentage
         rows.append([
@@ -2560,6 +2709,7 @@ def batch_summary_rows(results) -> list[list[str]]:
             f"{info.bms_soh:.0f}%" if info.bms_soh is not None else "",
             "、".join(info.window_quality) or "—",
             "完整" if pct is not None else "部分数据",
+            *trends[index],
         ])
     return rows
 
@@ -2584,12 +2734,14 @@ def format_batch_summary(results) -> str:
     return "\n".join(lines)
 
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
 
 
 def _csv_safe(value: str) -> str:
-    # 以公式字符开头的单元格（例如文件名）加前导单引号，防止 Excel 当作公式执行。
-    return f"'{value}" if value.startswith(_CSV_FORMULA_PREFIXES) else value
+    # Excel may ignore leading whitespace/control characters before formulas.
+    # Keep the original cell value intact after the protective apostrophe.
+    probe = value.lstrip(" \t\r\n\ufeff\x00\x0b\x0c")
+    return f"'{value}" if probe.startswith(_CSV_FORMULA_PREFIXES) else value
 
 
 def format_batch_summary_csv(results) -> str:
