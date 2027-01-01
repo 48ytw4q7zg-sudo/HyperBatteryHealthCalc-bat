@@ -1241,6 +1241,56 @@ class CliExportTests(unittest.TestCase):
 
 
 
+    def test_batch_summary_compares_only_same_device_reports_with_compatible_metrics(self):
+        older = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_auto=False,
+            design_capacity_source="manual",
+            min_learned_capacity=4500,
+            device_name="Test Phone",
+            device_codename="phone-a",
+            report_time="2026-10-01 10:00:00",
+            bms_full_capacity=4800,
+            bms_cycle_count=150,
+        )
+        newer = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_auto=False,
+            design_capacity_source="manual",
+            min_learned_capacity=4400,
+            device_name="Test Phone",
+            device_codename="phone-a",
+            report_time="2026-12-01 10:00:00",
+            bms_full_capacity=4650,
+            bms_cycle_count=155,
+        )
+        other_device = BatteryInfo(
+            design_capacity=5000,
+            design_capacity_auto=False,
+            design_capacity_source="manual",
+            min_learned_capacity=4900,
+            device_name="Another Phone",
+            device_codename="phone-b",
+            report_time="2026-11-01 10:00:00",
+            bms_full_capacity=4950,
+            bms_cycle_count=20,
+        )
+        rows = batch_summary_rows([
+            ("older.zip", older, None),
+            ("newer.zip", newer, None),
+            ("other.zip", other_device, None),
+        ])
+
+        self.assertEqual(rows[1][9], "2026-12-01 10:00:00")
+        self.assertEqual(rows[1][10], "older.zip")
+        self.assertEqual(rows[1][11], "-2.00")
+        self.assertEqual(rows[1][12], "-150")
+        self.assertEqual(rows[1][13], "+5")
+        self.assertIn("同设备报告", rows[1][14])
+        self.assertEqual(rows[2][10], "")
+        self.assertEqual(rows[2][11], "")
+        self.assertEqual(rows[2][13], "")
+
 if __name__ == "__main__":
     unittest.main()
 
