@@ -2619,7 +2619,13 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 def _csv_safe(value: str) -> str:
     # 以公式字符开头的单元格（例如文件名）加前导单引号，防止 Excel 当作公式执行。
-    return f"'{value}" if value.startswith(_CSV_FORMULA_PREFIXES) else value
+    # 先识别并去掉可能被电子表格忽略的前导控制/空白字符，避免 "  =..." 绕过。
+    if not isinstance(value, str):
+        return value
+    normalized = value.lstrip("\\x00\\t\\r\\n ")
+    formula_like = normalized.startswith(("=", "+", "-", "@"))
+    control_prefixed = value.startswith(_CSV_FORMULA_PREFIXES)
+    return f"'{normalized}" if formula_like or control_prefixed else value
 
 
 def format_batch_summary_csv(results) -> str:
