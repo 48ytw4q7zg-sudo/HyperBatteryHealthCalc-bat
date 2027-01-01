@@ -1235,6 +1235,98 @@ class CliExportTests(unittest.TestCase):
         self.assertIsNone(info.bms_full_capacity)
         self.assertTrue(any("charge_logger 解析失败" in item and "ValueError" in item for item in info.parse_warnings))
 
+    def test_nested_zip_total_expansion_budget_applies_across_archives(self):
+        def inner(name):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(name, _WEAK_EVIDENCE_BUGREPORT)
+            return buffer.getvalue()
+
+        first = inner("bugreport-first.txt")
+        second = inner("bugreport-second.txt")
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "nested-budget.zip"
+            with zipfile.ZipFile(report_path, "w") as outer:
+                outer.writestr("nested-first.zip", first)
+                outer.writestr("nested-second.zip", second)
+
+            total_limit = len(first) + len(second) - 1
+            with patch.object(BatteryExtractor, "_MAX_TOTAL_NESTED_ZIP_BYTES", total_limit):
+                info = BatteryExtractor().extract(report_path)
+
+        self.assertTrue(info.has_design_capacity, "first valid nested report remains usable")
+        self.assertTrue(any("内层归档累计解压量超过安全上限" in item for item in info.parse_warnings))
+
+    def test_charge_logger_tar_total_expansion_budget_is_enforced(self):
+        class Member:
+            def __init__(self, size):
+                self.name = "unrelated.bin"
+                self.size = size
+
+            def isfile(self):
+                return True
+
+        class FakeTar:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def __iter__(self):
+                return iter((Member(6), Member(6)))
+
+            def extractfile(self, _member):
+                raise AssertionError("non-text TAR members must not be extracted")
+
+        class FakeZip:
+            def open(self, _entry):
+                return io.BytesIO(b"tar")
+
+        entry = zipfile.ZipInfo("charge_logger.tar")
+        entry.file_size = 3
+        with patch.object(battery_core.tarfile, "open", return_value=FakeTar()), \\
+                patch.object(BatteryExtractor, "_MAX_TAR_TOTAL_BYTES", 10):
+            with self.assertRaisesRegex(ValueError, "TAR 累计展开量超过安全上限"):
+                BatteryExtractor()._parse_charge_logger_entry(
+                    FakeZip(), entry, battery_core._BmsCollector(), battery_core._ExtractRun()
+                )
+
+    def test_charge_logger_tar_member_count_is_bounded(self):
+        class Member:
+            def __init__(self):
+                self.name = "unrelated.bin"
+                self.size = 1
+
+            def isfile(self):
+                return True
+
+        class FakeTar:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def __iter__(self):
+                return iter((Member(), Member()))
+
+            def extractfile(self, _member):
+                raise AssertionError("non-text TAR members must not be extracted")
+
+        class FakeZip:
+            def open(self, _entry):
+                return io.BytesIO(b"tar")
+
+        entry = zipfile.ZipInfo("charge_logger.tar")
+        entry.file_size = 3
+        with patch.object(battery_core.tarfile, "open", return_value=FakeTar()), \\
+                patch.object(BatteryExtractor, "_MAX_TAR_MEMBERS", 1):
+            with self.assertRaisesRegex(ValueError, "TAR 成员数量超过安全上限"):
+                BatteryExtractor()._parse_charge_logger_entry(
+                    FakeZip(), entry, battery_core._BmsCollector(), battery_core._ExtractRun()
+                )
+
     def test_extractor_rejects_too_many_nested_archives_before_decompression(self):
         with tempfile.TemporaryDirectory() as tmp:
             report_path = Path(tmp) / "many-nested.zip"
