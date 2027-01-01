@@ -2622,7 +2622,7 @@ def _csv_safe(value: str) -> str:
     # 先识别并去掉可能被电子表格忽略的前导控制/空白字符，避免 "  =..." 绕过。
     if not isinstance(value, str):
         return value
-    normalized = value.lstrip("\\x00\\t\\r\\n ")
+    normalized = value.lstrip("\x00\t\r\n ")
     formula_like = normalized.startswith(("=", "+", "-", "@"))
     control_prefixed = value.startswith(_CSV_FORMULA_PREFIXES)
     return f"'{normalized}" if formula_like or control_prefixed else value
