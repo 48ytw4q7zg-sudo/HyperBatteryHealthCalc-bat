@@ -2389,7 +2389,7 @@ class _BmsCollector:
 
 # ── 报告导出（JSON / 批量汇总 / 脱敏 / 指纹）────────────────────────────────
 
-_BATCH_COLUMNS = ("文件", "型号", "健康度", "证据强度", "设计容量来源", "循环次数", "BMS SoH", "统计窗口", "状态")
+_BATCH_COLUMNS = ("文件", "型号", "健康度", "证据强度", "设计容量来源", "循环次数", "BMS SoH", "统计窗口", "状态", "报告时间", "比较基准", "健康度变化(百分点)", "BMS满充容量变化(mAh)", "循环数变化", "比较说明")
 
 
 def file_fingerprint(path: Path) -> dict:
@@ -2542,12 +2542,93 @@ def build_report_payload(info: BatteryInfo, fingerprint: Optional[dict] = None) 
     }
 
 
-def batch_summary_rows(results) -> list[list[str]]:
-    """results: [(文件名, BatteryInfo | None, 错误文本 | None)] → 汇总表行。"""
-    rows = []
-    for name, info, error in results:
+def _batch_trend_fields(results) -> list[list[str]]:
+    """跨同设备报告比较趋势；缺少可比来源时明确留空，不混算不同口径。"""
+    fields = [["", "", "", "", "", ""] for _ in results]
+    groups: dict[str, list[tuple[int, str, BatteryInfo]]] = {}
+
+    for index, (name, info, error) in enumerate(results):
         if info is None:
-            rows.append([name, "", "", "", "", "", "", "", f"失败：{error}"])
+            continue
+        device = str(info.device_codename or info.device_name or "").strip().casefold()
+        report_time = str(info.report_time or "").strip()
+        fields[index][0] = report_time
+        if not device:
+            fields[index][5] = "无法比较：缺少设备标识"
+            continue
+        if not report_time:
+            fields[index][5] = "无法比较：缺少报告时间"
+            continue
+        groups.setdefault(device, []).append((index, str(name), info))
+
+    def bms_full_capacity(info: BatteryInfo):
+        if info.bms_full_capacity is not None:
+            return info.bms_full_capacity
+        points = [point for point in info.bms_history if point.full_mah is not None]
+        return points[-1].full_mah if points else None
+
+    for reports in groups.values():
+        reports.sort(key=lambda item: (str(item[2].report_time or ""), item[0]))
+        previous = None
+        for index, name, info in reports:
+            if previous is None:
+                fields[index][5] = "该设备首份有效报告"
+                previous = (name, info)
+                continue
+
+            previous_name, older = previous
+            fields[index][1] = previous_name
+            changes = []
+
+            older_design = older.design_capacity
+            current_design = info.design_capacity
+            same_design_basis = (
+                bool(older.design_capacity_source)
+                and older.design_capacity_source == info.design_capacity_source
+                and older_design is not None and current_design is not None
+                and older_design > 0 and current_design > 0
+                and abs(current_design - older_design) / max(current_design, older_design) <= 0.03
+            )
+            if (same_design_basis and older.health_percentage is not None
+                    and info.health_percentage is not None):
+                delta = info.health_percentage - older.health_percentage
+                fields[index][2] = f"{delta:+.2f}"
+                changes.append("健康度")
+
+            older_bms_full = bms_full_capacity(older)
+            current_bms_full = bms_full_capacity(info)
+            if older_bms_full is not None and current_bms_full is not None:
+                delta = current_bms_full - older_bms_full
+                fields[index][3] = f"{delta:+.0f}"
+                changes.append("BMS满充容量")
+
+            older_cycles = older.bms_cycle_count
+            current_cycles = info.bms_cycle_count
+            if older_cycles is not None and current_cycles is not None:
+                fields[index][4] = f"{current_cycles - older_cycles:+d}"
+                changes.append("BMS循环数")
+            elif (older.cycle_count is not None and info.cycle_count is not None
+                    and older.cycle_count_source
+                    and older.cycle_count_source == info.cycle_count_source):
+                fields[index][4] = f"{info.cycle_count - older.cycle_count:+d}"
+                changes.append("循环数")
+
+            fields[index][5] = (
+                "相对上一份同设备报告：" + "、".join(changes)
+                if changes else "无法比较：缺少同口径指标"
+            )
+            previous = (name, info)
+
+    return fields
+
+
+def batch_summary_rows(results) -> list[list[str]]:
+    """results: [(文件名, BatteryInfo | None, 错误文本 | None)] → 汇总及跨报告趋势行。"""
+    trends = _batch_trend_fields(results)
+    rows = []
+    for index, (name, info, error) in enumerate(results):
+        if info is None:
+            rows.append([name, "", "", "", "", "", "", "", f"失败：{error}", *trends[index]])
             continue
         pct = info.health_percentage
         rows.append([
@@ -2560,6 +2641,7 @@ def batch_summary_rows(results) -> list[list[str]]:
             f"{info.bms_soh:.0f}%" if info.bms_soh is not None else "",
             "、".join(info.window_quality) or "—",
             "完整" if pct is not None else "部分数据",
+            *trends[index],
         ])
     return rows
 
