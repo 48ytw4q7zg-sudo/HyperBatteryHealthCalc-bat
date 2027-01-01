@@ -1543,8 +1543,8 @@ class CliExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             first_path = Path(tmp) / "first-report.zip"
             second_path = Path(tmp) / "second-report.zip"
-            self._build_nested_report(first_path, serial=serial)
-            self._build_nested_report(second_path, serial=serial)
+            BatteryCoreTests()._build_nested_report(first_path, serial=serial)
+            BatteryCoreTests()._build_nested_report(second_path, serial=serial)
 
             first = BatteryExtractor().extract(first_path)
             second = BatteryExtractor().extract(second_path)
